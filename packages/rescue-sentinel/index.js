@@ -281,6 +281,26 @@ export function exportPluginsManifest(paths, cfg) {
   return { ok, target, entries: entries.length, bundles: bundles.length }
 }
 
+/**
+ * 安全地把事件 payload 描述成字符串。
+ * Cordis 的事件对象带访问器，不带 inject 直接读属性或 JSON.stringify 会抛
+ * 'cannot get property "toJSON" without inject'，反而把真正的错误盖掉。
+ * 所以每一步都 try 包住、逐级降级，宁可拿到 unknown 也不能再抛。
+ */
+export function describePayload(payload) {
+  const pick = (fn) => { try { return fn() } catch { return undefined } }
+  if (payload === null || payload === undefined) return 'unknown'
+  if (typeof payload === 'string') return payload
+  if (typeof payload !== 'object') return String(payload)
+  const direct = pick(() => payload.message)
+  if (typeof direct === 'string' && direct) return direct
+  const nested = pick(() => payload.error && payload.error.message)
+  if (typeof nested === 'string' && nested) return nested
+  const asJson = pick(() => JSON.stringify(payload))
+  if (typeof asJson === 'string' && asJson && asJson !== '{}') return asJson.slice(0, 400)
+  return pick(() => Object.prototype.toString.call(payload)) || 'unknown'
+}
+
 export function resolvePaths(env = process.env) {
   const home = env.DSH_HOME || '/data/data/io.github.jackwener.dsh/files/dsh-home'
   const filesRoot = join(home, '..')
@@ -678,10 +698,7 @@ export function apply(ctx, config) {
 
   // ── 请求错误记录 ────────────────────────────────────────────────────────
   const onAgentError = guarded((payload) => {
-    const message = payload && typeof payload === 'object'
-      ? (payload.message || payload.error && payload.error.message || JSON.stringify(payload).slice(0, 400))
-      : String(payload)
-    record('请求错误', String(message).slice(0, 500))
+    record('请求错误', String(describePayload(payload)).slice(0, 500))
   }, (error) => note(rescueDir, `错误监听异常: ${error && error.message}`))
   for (const eventName of ['agent/error', 'agent/request-error']) {
     try { ctx.on(eventName, onAgentError) } catch (error) { note(rescueDir, `监听 ${eventName} 失败: ${error && error.message}`) }
@@ -719,6 +736,7 @@ export function apply(ctx, config) {
 
 /** 测试用内部导出。 */
 export const internals = {
+  describePayload,
   normalizeConfig,
   setDisabledInPatch,
   auditToolSchema,
