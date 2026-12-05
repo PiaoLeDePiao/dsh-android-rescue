@@ -59,6 +59,8 @@ summary::before{content:"▸ ";color:var(--dim)}
 details[open] summary::before{content:"▾ "}
 kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:1px 5px;background:#12151a}
 </style>
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#14161a">
 </head>
 <body>
 <header>
@@ -295,6 +297,34 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
+  function isLocalConsole(){
+    var h = location.hostname;
+    return (location.protocol === 'http:' || location.protocol === 'https:') &&
+           (h === '127.0.0.1' || h === 'localhost' || h === '::1');
+  }
+  function refreshManifest(){
+    if (!isLocalConsole()) return;
+    fetch('./api/state').then(function(r){ return r.json() }).then(function(data){
+      window.DSH_PLUGINS = data;
+      loadPluginManifest();
+    }).catch(function(){ /* ignore */ });
+  }
+  function performAction(order){
+    if (!isLocalConsole()) {
+      download(orderName(order), JSON.stringify(order, null, 2));
+      return;
+    }
+    toast('执行中…');
+    fetch('./api/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(order)
+    }).then(function(r){ return r.json() }).then(function(res){
+      toast((res.ok ? '✅ ' : '❌ ') + (res.detail || ''));
+      if (res.ok) setTimeout(function(){ toast('改的是 patch/状态文件，重启 DSH 后生效'); }, 1100);
+      setTimeout(refreshManifest, 600);
+    }).catch(function(e){ toast('执行失败：' + e.message) });
+  }
   function download(name, text){
     var blob = new Blob([text], { type: 'application/json' });
     var url = URL.createObjectURL(blob);
@@ -316,7 +346,7 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
     var action = $('#action').value, target = $('#target').value.trim();
     if ((action === 'disable-plugin' || action === 'enable-plugin' || action === 'suspend-bundle') && !target) return toast('先填目标 id');
     var order = buildOrder(action, target, $('#reason').value.trim());
-    download(orderName(order), JSON.stringify(order, null, 2));
+    performAction(order);
   });
   $('#copyJson').addEventListener('click', function(){
     var order = buildOrder($('#action').value, $('#target').value.trim(), $('#reason').value.trim());
@@ -362,7 +392,7 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
     }
     var when = '';
     try { when = new Date(data.generatedAt).toLocaleString() } catch (e) { when = data.generatedAt || '' }
-    meta.textContent = '清单生成于 ' + when + (data.safeMode ? ' · ⚠️ 安全模式开着' : '');
+    meta.textContent = '清单生成于 ' + when + (data.safeMode ? ' · ⚠️ 安全模式开着' : '') + (isLocalConsole() ? ' · 本机控制台，可直接执行' : ' · 离线模式，操作会生成指令文件');
     var html = '';
     var entries = data.entries || [];
     if (entries.length) {
@@ -394,7 +424,7 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
     $('#pluginsList [data-act]').forEach(function(btn){
       btn.addEventListener('click', function(){
         var order = buildOrder(btn.dataset.act, btn.dataset.id, '救援台点击：' + btn.textContent.trim() + ' ' + btn.dataset.id);
-        download(orderName(order), JSON.stringify(order, null, 2));
+        performAction(order);
       });
     });
   }
