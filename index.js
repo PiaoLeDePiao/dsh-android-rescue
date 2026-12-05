@@ -37,42 +37,49 @@ const DEFAULT_CONFIG = {
 }
 
 /** 校验配置：非法配置在加载期响亮失败（宁可整个插件不挂载，也不要半残运行）。 */
-export function normalizeConfig(raw = {}) {
+export function normalizeConfig(raw = {}, warn = () => {}) {
   const cfg = Object.assign({}, DEFAULT_CONFIG)
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new TypeError('dsh-rescue-sentinel: config 必须是对象')
+  const say = (m) => { try { warn(m) } catch { /* ignore */ } }
+
+  // 宽容原则：救援插件不能因为配置写歪就整体空转——它正是故障时唯一可用的东西。
+  // 读到不合法的值一律回退默认值并留一条警告，绝不像普通插件那样直接失效。
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    say("config 不是对象，全部使用默认值")
+    return cfg
   }
-  if (raw.enabled !== undefined) {
-    if (typeof raw.enabled !== 'boolean') throw new TypeError('dsh-rescue-sentinel: enabled 必须是布尔值')
-    cfg.enabled = raw.enabled
+
+  const asBool = (value, fallback, field) => {
+    if (value === undefined) return fallback
+    if (typeof value === "boolean") return value
+    if (typeof value === "string") {
+      const v = value.trim().toLowerCase()
+      if (v === "true" || v === "yes" || v === "on" || v === "1") return true
+      if (v === "false" || v === "no" || v === "off" || v === "0") return false
+    }
+    if (value === 1 || value === 0) return value === 1
+    say(field + " 不是布尔值（" + JSON.stringify(value) + "），用默认值 " + fallback)
+    return fallback
   }
+
+  const asAbsPath = (value, fallback, field) => {
+    if (value === undefined) return fallback
+    if (typeof value === "string" && value.trim().startsWith("/")) return value.trim()
+    say(field + " 不是绝对路径（" + JSON.stringify(value) + "），用默认值 " + fallback)
+    return fallback
+  }
+
+  cfg.enabled = asBool(raw.enabled, cfg.enabled, "enabled")
+
   if (raw.consolePort !== undefined) {
     const p = Number(raw.consolePort)
-    if (!Number.isInteger(p) || p < 1024 || p > 65535) {
-      throw new TypeError('dsh-rescue-sentinel: consolePort 必须是 1024-65535 的整数')
-    }
-    cfg.consolePort = p
+    if (Number.isInteger(p) && p >= 1024 && p <= 65535) cfg.consolePort = p
+    else say("consolePort 必须是 1024-65535 的整数（" + JSON.stringify(raw.consolePort) + "），用默认值 " + cfg.consolePort)
   }
-  if (raw.watchDirectory !== undefined) {
-    if (typeof raw.watchDirectory !== 'string' || !raw.watchDirectory.startsWith('/')) {
-      throw new TypeError('dsh-rescue-sentinel: watchDirectory 必须是绝对路径')
-    }
-    cfg.watchDirectory = raw.watchDirectory
-  }
-  if (raw.rescueDirectory !== undefined) {
-    if (typeof raw.rescueDirectory !== 'string' || !raw.rescueDirectory.startsWith('/')) {
-      throw new TypeError('dsh-rescue-sentinel: rescueDirectory 必须是绝对路径')
-    }
-    cfg.rescueDirectory = raw.rescueDirectory
-  }
-  if (raw.autoDisableUnsafeTools !== undefined) {
-    if (typeof raw.autoDisableUnsafeTools !== 'boolean') throw new TypeError('dsh-rescue-sentinel: autoDisableUnsafeTools 必须是布尔值')
-    cfg.autoDisableUnsafeTools = raw.autoDisableUnsafeTools
-  }
-  if (raw.remindOnErrors !== undefined) {
-    if (typeof raw.remindOnErrors !== 'boolean') throw new TypeError('dsh-rescue-sentinel: remindOnErrors 必须是布尔值')
-    cfg.remindOnErrors = raw.remindOnErrors
-  }
+
+  cfg.watchDirectory = asAbsPath(raw.watchDirectory, cfg.watchDirectory, "watchDirectory")
+  cfg.rescueDirectory = asAbsPath(raw.rescueDirectory, cfg.rescueDirectory, "rescueDirectory")
+  cfg.autoDisableUnsafeTools = asBool(raw.autoDisableUnsafeTools, cfg.autoDisableUnsafeTools, "autoDisableUnsafeTools")
+  cfg.remindOnErrors = asBool(raw.remindOnErrors, cfg.remindOnErrors, "remindOnErrors")
   return cfg
 }
 
@@ -706,11 +713,12 @@ function guarded(fn, onError) {
 export function apply(ctx, config) {
   let cfg
   try {
-    cfg = normalizeConfig(config || {})
+    // 宽容解析：配置写歪只告警不空转（救援插件必须活着）。
+    cfg = normalizeConfig(config || {}, (m) => note(RESCUE, "配置告警：" + m))
   } catch (error) {
-    // 配置非法：注册零贡献、只留一条日志，避免牵连引擎。
-    try { note(RESCUE, `配置非法，插件空转：${error && error.message}`) } catch { /* ignore */ }
-    return
+    // 兜底：连宽容解析都抛出时，仍用默认配置继续跑——救援插件不能死。
+    try { note(RESCUE, `配置解析异常，改用默认值继续：${error && error.message}`) } catch { /* ignore */ }
+    cfg = normalizeConfig({})
   }
   if (!cfg.enabled) {
     note(cfg.rescueDirectory, '配置 enabled=false，救援哨兵空转')
