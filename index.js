@@ -1,880 +1,340 @@
-// dsh-rescue-sentinel — 模型不可用时的现场记录、排查与初步修复
+// dsh-mobile-tables — 让手机窄屏上的 Markdown 表格不再被省略号截断
 //
-// 设计前提（实测结论）：
-//   · 本机无 root；app 非 debuggable（run-as 被拒）；Shizuku 是 uid=2000(shell)，
-//     进不了 /data/data/io.github.jackwener.dsh。外部工具改不了私有目录。
-//   · 唯一能改私有目录的，是引擎自己。所以救援必须由一个"极简、加载期绝不抛错"的
-//     插件完成，而不是靠外部程序。
-//   · /sdcard 是双方都能碰的地方：救援台（浏览器）往 Download 丢指令文件，
-//     本插件启动时扫描并执行。
+// 为什么需要它：DSH-Android 的聊天界面是原生 Compose 渲染，Markdown 表格由
+// mikepenz/multiplatform-markdown-renderer 的 MarkdownTable 绘制，每个单元格固定
+// maxLines = 1 + TextOverflow.Ellipsis，列宽固定（默认 160dp）。超出一行的文字直接
+// 被 "…" 吃掉，横向滑动也找不回来 —— 插件改不了那个组件，但能改进入它的内容。
 //
-// 铁律：本插件的任何逻辑都不允许把异常抛出去。加载期抛错会牵连整个引擎，
-// 请求期注册非法工具 schema 会让所有对话 400 —— 那正是它要防止的事故。
+// 做法：
+//   1) 系统提示注入「窄屏输出规则」，长文本不再塞进表格，改成逐条卡片列表；
+//   2) 注册 table_html 工具，真的需要宽表时写成可换行 / 可横滚的自包含 HTML 文件。
+//
+// ⚠️ 安全红线（见 skill `dsh-plugin-safety`）：工具定义会随每一个请求发给模型 API，
+//    parameters 必须是合法的 object schema —— { type:'object', properties:{…} }。
+//    少写这层外壳会让 API 对**所有对话**返回 400（本插件 v0.1.0 就栽在这里）。
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, appendFileSync, unlinkSync, copyFileSync } from 'node:fs'
-import { join, basename } from 'node:path'
-import { createServer } from 'node:http'
+import { writeFileSync, mkdirSync } from 'node:fs'
+import { join, resolve, dirname } from 'node:path'
 
-/** 稳定插件名。 */
-export const name = 'dsh-rescue-sentinel'
-/** 不声明必选服务：服务缺失时本插件仍需加载（用 ctx.inject 按需接入）。 */
-export const inject = []
+export const name = 'dsh-mobile-tables'
+export const inject = ['systemPrompt']
 
-const DOWNLOAD = '/sdcard/Download'
-const RESCUE = '/sdcard/Download/工作台/dsh救援'
-const LOGS = join(RESCUE, 'logs')
-const DONE = join(RESCUE, 'done')
-const ORDER_PREFIX = 'dsh-rescue-'
-const MIGRATED_AT_KEY = 'rescue-sentinel:migrated-orders'
+const DEFAULT_OUTPUT_DIR = '/sdcard/Download/dsh-tables'
+const SECTION_NAME = 'mobile-tables:screen-rules'
+const SECTION_ORDER = 10250
+const LEVELS = new Set(['balanced', 'strict'])
 
-const DEFAULT_CONFIG = {
-  consolePort: 8788,
-  enabled: true,
-  watchDirectory: DOWNLOAD,
-  rescueDirectory: RESCUE,
-  autoDisableUnsafeTools: false,
-  remindOnErrors: true,
+// ── 配置 ────────────────────────────────────────────────────────────────────
+// app 私有目录里的裸 ESM 插件解析不到 @deepseek-ai/schemastery（profile 的
+// node_modules 没有它），所以手写校验：非法配置在加载期响亮失败，绝不静默降级。
+
+function normalizeConfig(raw) {
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+
+  const enabled = cfg.enabled === undefined ? true : cfg.enabled
+  if (typeof enabled !== 'boolean') throw new TypeError('mobile-tables: config.enabled 必须是布尔值')
+  if (!enabled) return { enabled: false }
+
+  const level = cfg.level === undefined ? 'balanced' : cfg.level
+  if (!LEVELS.has(level)) {
+    throw new TypeError(`mobile-tables: config.level 只能是 balanced / strict，收到 ${JSON.stringify(level)}`)
+  }
+
+  const htmlTool = cfg.htmlTool === undefined ? true : cfg.htmlTool
+  if (typeof htmlTool !== 'boolean') throw new TypeError('mobile-tables: config.htmlTool 必须是布尔值')
+
+  const outputDir = cfg.outputDir === undefined ? DEFAULT_OUTPUT_DIR : cfg.outputDir
+  if (typeof outputDir !== 'string' || outputDir.trim() === '') {
+    throw new TypeError('mobile-tables: config.outputDir 必须是非空字符串')
+  }
+
+  const extraRules = cfg.extraRules === undefined ? '' : cfg.extraRules
+  if (typeof extraRules !== 'string') throw new TypeError('mobile-tables: config.extraRules 必须是字符串')
+
+  return { enabled: true, level, htmlTool, outputDir: outputDir.trim(), extraRules }
 }
 
-/** 校验配置：非法配置在加载期响亮失败（宁可整个插件不挂载，也不要半残运行）。 */
-export function normalizeConfig(raw = {}, warn = () => {}) {
-  const cfg = Object.assign({}, DEFAULT_CONFIG)
-  const say = (m) => { try { warn(m) } catch { /* ignore */ } }
+// ── 系统提示规则 ────────────────────────────────────────────────────────────
 
-  // 宽容原则：救援插件不能因为配置写歪就整体空转——它正是故障时唯一可用的东西。
-  // 读到不合法的值一律回退默认值并留一条警告，绝不像普通插件那样直接失效。
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
-    say("config 不是对象，全部使用默认值")
-    return cfg
-  }
-
-  const asBool = (value, fallback, field) => {
-    if (value === undefined) return fallback
-    if (typeof value === "boolean") return value
-    if (typeof value === "string") {
-      const v = value.trim().toLowerCase()
-      if (v === "true" || v === "yes" || v === "on" || v === "1") return true
-      if (v === "false" || v === "no" || v === "off" || v === "0") return false
-    }
-    if (value === 1 || value === 0) return value === 1
-    say(field + " 不是布尔值（" + JSON.stringify(value) + "），用默认值 " + fallback)
-    return fallback
-  }
-
-  const asAbsPath = (value, fallback, field) => {
-    if (value === undefined) return fallback
-    if (typeof value === "string" && value.trim().startsWith("/")) return value.trim()
-    say(field + " 不是绝对路径（" + JSON.stringify(value) + "），用默认值 " + fallback)
-    return fallback
-  }
-
-  cfg.enabled = asBool(raw.enabled, cfg.enabled, "enabled")
-
-  if (raw.consolePort !== undefined) {
-    const p = Number(raw.consolePort)
-    if (Number.isInteger(p) && p >= 1024 && p <= 65535) cfg.consolePort = p
-    else say("consolePort 必须是 1024-65535 的整数（" + JSON.stringify(raw.consolePort) + "），用默认值 " + cfg.consolePort)
-  }
-
-  cfg.watchDirectory = asAbsPath(raw.watchDirectory, cfg.watchDirectory, "watchDirectory")
-  cfg.rescueDirectory = asAbsPath(raw.rescueDirectory, cfg.rescueDirectory, "rescueDirectory")
-  cfg.autoDisableUnsafeTools = asBool(raw.autoDisableUnsafeTools, cfg.autoDisableUnsafeTools, "autoDisableUnsafeTools")
-  cfg.remindOnErrors = asBool(raw.remindOnErrors, cfg.remindOnErrors, "remindOnErrors")
-  return cfg
-}
-
-function safeMkdir(dir) {
-  try { if (!existsSync(dir)) mkdirSync(dir, { recursive: true }) } catch { /* 忽略：只读挂载等 */ }
-}
-
-function safeRead(path, fallback = '') {
-  try { return readFileSync(path, 'utf8') } catch { return fallback }
-}
-
-/** 原子写：同目录 .tmp + rename。失败退回直接写，绝不抛出。 */
-function safeWrite(path, text) {
-  const tmp = path + '.tmp-rescue'
-  try {
-    writeFileSync(tmp, text, 'utf8')
-    renameSync(tmp, path)
-    return true
-  } catch {
-    try { writeFileSync(path, text, 'utf8'); return true } catch { return false }
-  } finally {
-    try { if (existsSync(tmp)) unlinkSync(tmp) } catch { /* ignore */ }
-  }
-}
-
-/** 维护路径的父目录并追加一行日志。 */
-function note(rescueDir, message) {
-  try {
-    safeMkdir(rescueDir)
-    safeMkdir(join(rescueDir, 'logs'))
-    const stamp = new Date().toISOString()
-    appendFileSync(join(rescueDir, 'logs', 'sentinel.log'), `[${stamp}] ${message}\n`, 'utf8')
-  } catch { /* 日志失败不影响任何事 */ }
-}
-
-/**
- * 在 patch 文本里给指定 id 的条目设置 disabled。
- * 不依赖 YAML 库：按缩进定位条目块，块内改/插 `disabled:` 行。
- * @returns {{ text: string, changed: boolean, found: boolean, reason?: string }}
- */
-export function setDisabledInPatch(text, id, disabled) {
-  if (typeof text !== 'string' || typeof id !== 'string' || id.length === 0) {
-    return { text, changed: false, found: false, reason: '参数非法' }
-  }
-  const lines = text.split('\n')
-  const idRe = new RegExp('^(\\s*)-\\s*id:\\s*[\'"]?' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[\'"]?\\s*$')
-  let start = -1
-  let indent = 0
-  for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(idRe)
-    if (m) { start = i; indent = m[1].length; break }
-  }
-  if (start === -1) return { text, changed: false, found: false, reason: `没有找到 id: ${id}` }
-
-  // 条目块结束：下一个缩进 <= indent 且非空、非注释的行
-  let end = lines.length - 1
-  for (let i = start + 1; i < lines.length; i++) {
-    const line = lines[i]
-    if (line.trim() === '') continue
-    if (line.trim().startsWith('#')) continue
-    const lead = line.match(/^(\s*)/)[1].length
-    if (lead <= indent) { end = i - 1; break }
-  }
-  while (end > start && lines[end].trim() === '') end--
-
-  const bodyIndent = ' '.repeat(indent + 2)
-  let disabledLine = -1
-  for (let i = start + 1; i <= end; i++) {
-    if (/^\s*disabled:\s*/.test(lines[i])) { disabledLine = i; break }
-  }
-
-  if (disabled) {
-    if (disabledLine !== -1) {
-      if (/^\s*disabled:\s*true\s*$/.test(lines[disabledLine])) {
-        return { text, changed: false, found: true, reason: '已经是禁用状态' }
-      }
-      const kept = lines.slice()
-      kept[disabledLine] = bodyIndent + 'disabled: true'
-      return { text: kept.join('\n'), changed: true, found: true }
-    }
-    const kept = lines.slice()
-    kept.splice(start + 1, 0, bodyIndent + 'disabled: true')
-    return { text: kept.join('\n'), changed: true, found: true }
-  }
-
-  if (disabledLine === -1) return { text, changed: false, found: true, reason: '本来就没有禁用' }
-  const kept = lines.slice()
-  kept.splice(disabledLine, 1)
-  return { text: kept.join('\n'), changed: true, found: true }
-}
-
-/**
- * 校验一个工具的 parameters 是否满足 API 侧的 object schema 要求。
- * 返回问题列表（空数组 = 合法）。
- */
-export function auditToolSchema(tool) {
-  const problems = []
-  const toolName = tool && typeof tool.name === 'string' ? tool.name : '(未命名)'
-  const params = tool && tool.parameters
-  if (params === undefined || params === null) return problems
-  const isObjectLike = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-  if (!isObjectLike(params)) {
-    problems.push(`${toolName}.parameters 必须是对象`)
-    return problems
-  }
-  if (typeof params.type !== 'string') {
-    const keys = Object.keys(params)
-    const looksLikeBareFields = keys.length > 0 && keys.every((k) => isObjectLike(params[k]) && typeof params[k].type === 'string')
-    if (looksLikeBareFields) {
-      problems.push(`${toolName}.parameters 把字段摊在了顶层（键: ${keys.join(', ')}），缺少 {type:'object', properties:{...}} 外壳 —— 这会让每个请求都 400`)
-    } else if (keys.length > 0) {
-      problems.push(`${toolName}.parameters 缺少 type 声明`)
-    }
-    return problems
-  }
-  if (params.type === 'object') {
-    if (!isObjectLike(params.properties)) {
-      problems.push(`${toolName}.parameters.properties 缺失或不是对象`)
-    } else {
-      for (const [key, prop] of Object.entries(params.properties)) {
-        if (!isObjectLike(prop)) { problems.push(`${toolName}.parameters.properties.${key} 不是对象`); continue }
-        if (typeof prop.type !== 'string') problems.push(`${toolName}.parameters.properties.${key} 缺少 type`)
-      }
-    }
-  }
-  return problems
-}
-
-/** 从 assembly 的工具列表里挑出 schema 非法的项。 */
-export function auditTools(tools) {
-  const results = []
-  if (!Array.isArray(tools)) return results
-  for (const tool of tools) {
-    const problems = auditToolSchema(tool)
-    if (problems.length > 0) results.push({ name: tool && tool.name, problems })
-  }
-  return results
-}
-
-/** 读取 Download 目录下的救援指令文件。 */
-export function listOrders(watchDirectory) {
-  const orders = []
-  let names = []
-  try { names = readdirSync(watchDirectory) } catch { return orders }
-  for (const fileName of names) {
-    if (!fileName.startsWith(ORDER_PREFIX) || !fileName.endsWith('.json')) continue
-    const full = join(watchDirectory, fileName)
-    try {
-      const parsed = JSON.parse(readFileSync(full, 'utf8'))
-      if (parsed && parsed.dshRescue === 1 && typeof parsed.action === 'string') {
-        orders.push({ file: full, fileName, order: parsed })
-      } else {
-        orders.push({ file: full, fileName, invalid: '不是合法的救援指令（缺 dshRescue:1 或 action）' })
-      }
-    } catch (error) {
-      orders.push({ file: full, fileName, invalid: `JSON 解析失败: ${error.message}` })
-    }
-  }
-  return orders
-}
-
-/** 解析引擎相关路径（全部来自 DSH_HOME，取不到就用默认）。 */
-
-// ── 插件清单导出（给救援台 PWA 用） ──────────────────────────────────────
-// 浏览器读不到 app 私有目录，所以哨兵把当前装载的插件写成一个同目录 JS 文件：
-// PWA 用 <script src="plugins-data.js"> 直接读到，无需任何权限。
-/** 解析 patch 里所有的 `- id:` 条目（本地 file:// 插件都在这）。 */
-export function listPatchEntries(text) {
+function buildRules(cfg) {
   const out = []
-  const lines = String(text || "").split("\n")
-  let cur = null
-  const close = () => { if (cur) { out.push(cur); cur = null } }
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    const m = line.match(/^(\s*)-\s*id:\s*['"]?([^'"\s]+)['"]?\s*$/)
-    if (m) {
-      close()
-      cur = { id: m[2], indent: m[1].length, name: "", disabled: false, line: i + 1 }
-      continue
-    }
-    if (!cur) continue
-    if (line.trim() === "" || line.trim().startsWith("#")) continue
-    const lead = line.match(/^(\s*)/)[1].length
-    if (lead <= cur.indent) { close(); continue }
-    const nm = line.match(/^\s*name:\s*['"]?(.+?)['"]?\s*$/)
-    if (nm && !cur.name) cur.name = nm[1]
-    const dm = line.match(/^\s*disabled:\s*(true|false)\s*$/)
-    if (dm) cur.disabled = dm[1] === "true"
+  out.push('## Fitting replies to the phone screen')
+  out.push('')
+  out.push('This app draws Markdown in a native mobile view. A Markdown table gets a fixed cell')
+  out.push('width (~160 dp) and **every cell is clipped to a single line with an ellipsis `…`**;')
+  out.push('the hidden text cannot be recovered by scrolling. Two or three columns already fill')
+  out.push('the screen width. A table therefore silently destroys any long text inside it.')
+  out.push('')
+
+  if (cfg.level === 'strict') {
+    out.push('**Never emit a Markdown table.** Give every structured answer in the record-list')
+    out.push('shape below.')
+  } else {
+    out.push('A table is acceptable **only** when all three hold: at most 3 columns, at most 5')
+    out.push('rows, and every cell is a short label of 8 characters or fewer. Otherwise use the')
+    out.push('record-list shape.')
   }
-  close()
-  return out
+
+  out.push('')
+  out.push('Record-list shape (one block per item, fields as sub-bullets that wrap freely):')
+  out.push('')
+  out.push('```')
+  out.push('**1. 附魔"过于昂贵"**')
+  out.push('- 现象：铁砧改一次要 8 级，附魔 15~30 级')
+  out.push('- 修复：铁砧花费 8 → 1，附魔花费 15~30 → 1~3（对比原版「长期过量经验消耗」）')
+  out.push('')
+  out.push('**2. 图书管理员交易**')
+  out.push('- 现象：1.21.1 没有「可交易」过滤')
+  out.push('- 修复：…')
+  out.push('```')
+  out.push('')
+  out.push('Rules of thumb:')
+  out.push('- Never start a table just to align columns; use a list.')
+  out.push('- Never leave a cell whose true content would need `…` to fit.')
+  out.push('- Put the long text in a bullet, not in a table cell.')
+  out.push('- A URL must stand alone on its own line with nothing after it — not even a')
+  out.push('  parenthesis, a period or a note. This app linkifies trailing text into the link')
+  out.push('  (e.g. http://127.0.0.1:8788/（已启用） becomes one broken link), so put the URL')
+  out.push('  alone on its line and any note on the next line.')
+
+  if (cfg.htmlTool) {
+    out.push('')
+    out.push('When a real matrix is unavoidable (the user explicitly asks for a table, or there')
+    out.push('are many rows × long cells), call the `table_html` tool with the Markdown table')
+    out.push('source. It writes a self-contained HTML file that wraps text and scrolls')
+    out.push('horizontally. Then give the reader the findings in prose plus the file path — do')
+    out.push('not paste the wide table into the reply.')
+  }
+
+  if (cfg.extraRules.trim()) {
+    out.push('')
+    out.push(cfg.extraRules.trim())
+  }
+
+  return out.join('\n')
 }
 
-/** 把当前插件装载情况写成 rescueDir/plugins-data.js，供救援台读取。 */
-/** 构建插件清单对象（纯函数，不落盘；控制台也用它，保证与写盘内容一致）。 */
-export function buildPluginsManifest(paths) {
-  const patchText = safeRead(paths.patch)
-  const entries = listPatchEntries(patchText)
-  let bundles = []
-  try {
-    const pkg = JSON.parse(safeRead(paths.pkg) || '{}')
-    if (pkg && pkg.dsh && pkg.dsh.profile && Array.isArray(pkg.dsh.profile.bundles)) bundles = pkg.dsh.profile.bundles
-  } catch { /* ignore */ }
-  const state = readState(paths)
-  const builtin = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app', '@dsh-android/bundle-android']
+// ── markdown 表格解析 ───────────────────────────────────────────────────────
+
+function splitRow(line) {
+  let s = line.trim()
+  if (s.startsWith('|')) s = s.slice(1)
+  if (s.endsWith('|')) s = s.slice(0, -1)
+  const cells = []
+  let cur = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (ch === '\\' && s[i + 1] === '|') { cur += '|'; i++; continue }
+    if (ch === '|') { cells.push(cur.trim()); cur = ''; continue }
+    cur += ch
+  }
+  cells.push(cur.trim())
+  return cells
+}
+
+function splitLoose(line) {
+  if (line.includes('\t')) return line.split('\t').map(c => c.trim())
+  return line.trim().split(/ {2,}/).map(c => c.trim())
+}
+
+function isSeparatorRow(line) {
+  const t = line.trim()
+  if (!t) return false
+  if (!t.includes('-')) return false
+  return /^\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?$/.test(t)
+}
+
+function parseTable(text) {
+  const rawLines = String(text || '').split(/\r?\n/).filter(l => l.trim() !== '')
+  if (rawLines.length === 0) throw new Error('table_html: markdown 内容为空')
+
+  const header = rawLines[0].includes('|') ? splitRow(rawLines[0]) : splitLoose(rawLines[0])
+  if (header.length === 0) throw new Error('table_html: 表头为空')
+
+  let bodyStart = 1
+  if (rawLines.length > 1 && isSeparatorRow(rawLines[1])) bodyStart = 2
+
+  const rows = []
+  for (let i = bodyStart; i < rawLines.length; i++) {
+    const cells = rawLines[i].includes('|') ? splitRow(rawLines[i]) : splitLoose(rawLines[i])
+    if (cells.length === 1 && cells[0] === '') continue
+    const padded = header.map((_, idx) => (cells[idx] === undefined ? '' : cells[idx]))
+    rows.push(padded)
+  }
+
+  if (rows.length === 0) throw new Error('table_html: 解析后没有数据行')
+  return { header, rows }
+}
+
+// ── HTML 渲染 ───────────────────────────────────────────────────────────────
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+
+function escapeHtml(value) {
+  return String(value === undefined || value === null ? '' : value).replace(/[&<>"']/g, ch => HTML_ESCAPES[ch])
+}
+
+function renderHtml({ title, header, rows }) {
+  const heading = title && String(title).trim() ? String(title).trim() : '表格'
+  const headHtml = header.map(h => `      <th>${escapeHtml(h)}</th>`).join('\n')
+  const bodyHtml = rows
+    .map(r => '    <tr>\n' + r.map(c => `      <td>${escapeHtml(c)}</td>`).join('\n') + '\n    </tr>')
+    .join('\n')
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(heading)}</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #1b1b1f; --muted: #6b6b75;
+    --line: #e3e3e8; --head: #f4f4f7; --zebra: #fafafc;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #16161a; --fg: #e8e8ec; --muted: #9a9aa5;
+            --line: #2c2c33; --head: #1f1f26; --zebra: #1a1a20; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; background: var(--bg); color: var(--fg);
+    font: 15px/1.6 -apple-system, "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  p.meta { margin: 0 0 16px; color: var(--muted); font-size: 13px; }
+  .scroller { overflow-x: auto; -webkit-overflow-scrolling: touch;
+              border: 1px solid var(--line); border-radius: 10px; }
+  table { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 14px; }
+  th, td {
+    padding: 10px 12px; text-align: left; vertical-align: top;
+    border-bottom: 1px solid var(--line); word-break: break-word; overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  th { position: sticky; top: 0; background: var(--head); font-weight: 600; white-space: nowrap; }
+  tbody tr:nth-child(even) { background: var(--zebra); }
+  tbody tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+  <h1>${escapeHtml(heading)}</h1>
+  <p class="meta">${rows.length} 行 × ${header.length} 列 · 单元格自动换行，可左右滑动</p>
+  <div class="scroller">
+    <table>
+      <thead>
+        <tr>
+${headHtml}
+        </tr>
+      </thead>
+      <tbody>
+${bodyHtml}
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>
+`
+}
+
+// ── table_html 工具 ─────────────────────────────────────────────────────────
+
+function slugify(value) {
+  const base = String(value || 'table')
+    .replace(/[\\/:*?"<>|\s]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40)
+  return base || 'table'
+}
+
+function makeTableHtmlTool(cfg) {
   return {
-    generatedAt: new Date().toISOString(),
-    bundles: bundles.map((name) => ({ name, builtin: builtin.indexOf(name) !== -1, suspended: Boolean(state.suspended && state.suspended[name]) })),
-    entries: entries.map((e) => ({ id: e.id, name: e.name, disabled: e.disabled, line: e.line })),
-    safeMode: Boolean(state.safeMode && state.safeMode.active),
-  }
-}
-
-export function exportPluginsManifest(paths, cfg) {
-  const rescueDir = (cfg && cfg.rescueDirectory) || RESCUE
-  const manifest = buildPluginsManifest(paths)
-  const js = '// 由 dsh-rescue-sentinel 自动生成，供救援台读取。不要手改，重启会覆盖。\nwindow.DSH_PLUGINS = ' + JSON.stringify(manifest, null, 2) + '\n'
-  const target = join(rescueDir, 'plugins-data.js')
-  const ok = safeWrite(target, js)
-  return { ok, target, entries: manifest.entries.length, bundles: manifest.bundles.length }
-}
-
-/** 本机救援台 HTTP 服务：127.0.0.1 上的静态页 + 操作接口。 */
-export async function startConsoleServer(cfg, paths, rescueDir, note) {
-  const host = '127.0.0.1'
-  const basePort = Number(cfg && cfg.consolePort) || 8788
-  const pagePath = join(rescueDir, 'index.html')
-  const readPage = () => {
-    try { return readFileSync(pagePath, 'utf8') } catch { return null }
-  }
-  const send = (res, code, type, body) => {
-    try {
-      res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' })
-      res.end(body)
-    } catch { /* ignore */ }
-  }
-  const handler = (req, res) => {
-    try {
-      const remote = req.socket && req.socket.remoteAddress
-      if (remote && remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1') {
-        send(res, 403, 'text/plain; charset=utf-8', '本机专用')
-        return
-      }
-      const url = new URL(req.url || '/', 'http://127.0.0.1')
-      const p = url.pathname
-      if (req.method === 'GET' && (p === '/' || p === '/index.html')) {
-        const html = readPage()
-        if (html === null) send(res, 404, 'text/plain; charset=utf-8', '找不到界面文件：' + pagePath)
-        else send(res, 200, 'text/html; charset=utf-8', html)
-        return
-      }
-      if (req.method === 'GET' && p === '/plugins-data.js') {
-        const manifest = buildPluginsManifest(paths)
-        send(res, 200, 'text/javascript; charset=utf-8',
-          'window.DSH_PLUGINS = ' + JSON.stringify(manifest, null, 2) + '\n')
-        return
-      }
-      if (req.method === 'GET' && p === '/api/state') {
-        send(res, 200, 'application/json; charset=utf-8', JSON.stringify(buildPluginsManifest(paths)))
-        return
-      }
-      if (req.method === 'GET' && p === '/manifest.webmanifest') {
-        send(res, 200, 'application/manifest+json; charset=utf-8', JSON.stringify({
-          name: 'DSH 救援台', short_name: 'DSH救援', start_url: '/', display: 'standalone',
-          background_color: '#14161a', theme_color: '#14161a',
-        }))
-        return
-      }
-      if (req.method === 'GET' && p === '/favicon.ico') { send(res, 204, 'image/x-icon', ''); return }
-      if (req.method === 'POST' && p === '/api/action') {
-        let raw = ''
-        req.on('data', (chunk) => { raw += chunk; if (raw.length > 65536) req.destroy() })
-        req.on('end', () => {
-          let body = {}
-          try { body = JSON.parse(raw || '{}') } catch { /* ignore */ }
-          let result
-          try {
-            result = runOrder({ order: body }, paths, { rescueDir })
-          } catch (error) {
-            result = { ok: false, detail: String(error && error.message) }
-          }
-          note(rescueDir, '控制台执行 ' + (body.action || '?') + ' ' + (body.target || '') + '：' + result.detail)
-          send(res, 200, 'application/json; charset=utf-8', JSON.stringify(result))
-        })
-        return
-      }
-      send(res, 404, 'text/plain; charset=utf-8', 'not found')
-    } catch (error) {
-      try { send(res, 500, 'text/plain; charset=utf-8', 'internal: ' + String(error && error.message)) } catch { /* ignore */ }
-    }
-  }
-  // 端口占用时顺延，最多试 10 个
-  for (let i = 0; i < 10; i++) {
-    const port = basePort + i
-    try {
-      const server = createServer(handler)
-      await new Promise((resolve, reject) => {
-        server.once('error', reject)
-        server.listen(port, host, () => resolve())
-      })
-      try { server.unref && server.unref() } catch { /* ignore */ }
-      const url = 'http://' + host + ':' + port + '/'
-      safeWrite(join(rescueDir, 'console-url.txt'), url + '\n')
-      note(rescueDir, '救援台控制台已启动：' + url)
-      return { server, url, port }
-    } catch { /* 换下一个端口 */ }
-  }
-  note(rescueDir, '控制台启动失败：' + basePort + '-' + (basePort + 9) + ' 都被占用')
-  return null
-}
-
-/**
- * 安全地把事件 payload 描述成字符串。
- * Cordis 的事件对象带访问器，不带 inject 直接读属性或 JSON.stringify 会抛
- * 'cannot get property "toJSON" without inject'，反而把真正的错误盖掉。
- * 所以每一步都 try 包住、逐级降级，宁可拿到 unknown 也不能再抛。
- */
-export function describePayload(payload) {
-  const pick = (fn) => { try { return fn() } catch { return undefined } }
-  if (payload === null || payload === undefined) return 'unknown'
-  if (typeof payload === 'string') return payload
-  if (typeof payload !== 'object') return String(payload)
-  const direct = pick(() => payload.message)
-  if (typeof direct === 'string' && direct) return direct
-  const nested = pick(() => payload.error && payload.error.message)
-  if (typeof nested === 'string' && nested) return nested
-  const asJson = pick(() => JSON.stringify(payload))
-  if (typeof asJson === 'string' && asJson && asJson !== '{}') return asJson.slice(0, 400)
-  return pick(() => Object.prototype.toString.call(payload)) || 'unknown'
-}
-
-export function resolvePaths(env = process.env) {
-  const home = env.DSH_HOME || '/data/data/io.github.jackwener.dsh/files/dsh-home'
-  const filesRoot = join(home, '..')
-  return {
-    home,
-    profile: join(home, 'profiles', 'android'),
-    patch: join(home, 'profiles', 'android', 'cordis.patch.yml'),
-    pkg: join(home, 'profiles', 'android', 'package.json'),
-    state: join(home, 'android', 'extensions-state.json'),
-    journal: join(home, 'android', 'boot-journal.json'),
-    crash: join(home, 'android', 'last-crash.json'),
-    logDir: join(filesRoot, 'logs'),
-  }
-}
-
-/** 读 extensions-state.json；坏了就当空状态，绝不抛出。 */
-export function readState(paths) {
-  const empty = { version: 1, suspended: {}, safeMode: { active: false, savedBundles: [] } }
-  const text = safeRead(paths.state)
-  if (!text) return empty
-  try {
-    const parsed = JSON.parse(text)
-    if (!parsed || typeof parsed !== 'object') return empty
-    if (!parsed.suspended || typeof parsed.suspended !== 'object') parsed.suspended = {}
-    if (!parsed.safeMode || typeof parsed.safeMode !== 'object') parsed.safeMode = { active: false, savedBundles: [] }
-    return parsed
-  } catch {
-    return empty
-  }
-}
-
-/** 写 extensions-state.json（先备份）。 */
-export function writeState(paths, state, rescueDir) {
-  const text = safeRead(paths.state)
-  if (text) safeWrite(paths.state + '.bak-sentinel-' + Date.now(), text)
-  const ok = safeWrite(paths.state, JSON.stringify(state, null, 2) + '\n')
-  note(rescueDir, ok ? '已写 extensions-state.json' : '写 extensions-state.json 失败')
-  return ok
-}
-
-/**
- * 执行一条救援指令。
- * 所有分支都不允许抛出：返回 { ok, detail } 供记录。
- */
-export function runOrder(entry, paths, options = {}) {
-  const rescueDir = options.rescueDir || RESCUE
-  const order = entry && entry.order
-  if (!order) return { ok: false, detail: entry && entry.invalid ? entry.invalid : '指令为空' }
-  const action = order.action
-  const target = typeof order.target === 'string' ? order.target.trim() : ''
-  try {
-    if (action === 'disable-plugin' || action === 'enable-plugin') {
-      if (!target) return { ok: false, detail: '缺少 target' }
-      const text = safeRead(paths.patch)
-      if (!text) return { ok: false, detail: '读不到 cordis.patch.yml' }
-      const wantDisabled = action === 'disable-plugin'
-      const result = setDisabledInPatch(text, target, wantDisabled)
-      if (!result.found) return { ok: false, detail: result.reason }
-      if (!result.changed) return { ok: true, detail: result.reason || '无需改动' }
-      const stamp = Date.now()
-      safeWrite(paths.patch + '.bak-sentinel-' + stamp, text)
-      const ok = safeWrite(paths.patch, result.text)
-      note(rescueDir, `${action} ${target}: ${ok ? '已改 patch' : '写 patch 失败'}（备份 .bak-sentinel-${stamp}）`)
-      return { ok, detail: ok ? `已${wantDisabled ? '禁用' : '启用'} ${target}，重启后生效` : '写 patch 失败' }
-    }
-
-    if (action === 'suspend-bundle' || action === 'resume-bundle') {
-      if (!target) return { ok: false, detail: '缺少 target' }
-      const state = readState(paths)
-      if (action === 'suspend-bundle') {
-        state.suspended[target] = { reason: 'rescue', at: Date.now(), message: String(order.reason || '').slice(0, 300) }
-      } else {
-        delete state.suspended[target]
-      }
-      const ok = writeState(paths, state, rescueDir)
-      return { ok, detail: ok ? `已${action === 'suspend-bundle' ? '暂停' : '恢复'} ${target}` : '写状态失败' }
-    }
-
-    if (action === 'safe-mode' || action === 'unsafe-mode') {
-      const state = readState(paths)
-      const on = action === 'safe-mode'
-      state.safeMode = Object.assign({}, state.safeMode, { active: on })
-      if (on) state.safeMode.reason = String(order.reason || 'rescue').slice(0, 200)
-      const ok = writeState(paths, state, rescueDir)
-      return { ok, detail: ok ? `安全模式已${on ? '开启' : '关闭'}，重启后生效` : '写状态失败' }
-    }
-
-    if (action === 'restore-patch') {
-      const dir = paths.profile
-      let names = []
-      try { names = readdirSync(dir) } catch { return { ok: false, detail: '读不到 profile 目录' } }
-      const backups = names
-        .filter((n) => n.startsWith('cordis.patch.yml.bak-'))
-        .map((n) => {
-          const full = join(dir, n)
-          let mtime = 0
-          try { mtime = existsSync(full) ? readFileSync(full).length : 0 } catch { /* ignore */ }
-          return { name: n, full, size: mtime }
-        })
-      if (backups.length === 0) return { ok: false, detail: '没有可用的备份' }
-      backups.sort((a, b) => b.name.localeCompare(a.name))
-      const latest = backups[0]
-      const text = safeRead(latest.full)
-      if (!text) return { ok: false, detail: '备份读不出来' }
-      const current = safeRead(paths.patch)
-      if (current) safeWrite(paths.patch + '.bak-before-restore-' + Date.now(), current)
-      const ok = safeWrite(paths.patch, text)
-      note(rescueDir, `restore-patch: 用 ${latest.name} 覆盖（${ok ? '成功' : '失败'}）`)
-      return { ok, detail: ok ? `已用 ${latest.name} 恢复` : '恢复失败' }
-    }
-
-    if (action === 'snapshot-logs') {
-      safeMkdir(join(rescueDir, 'logs'))
-      let names = []
-      try { names = readdirSync(paths.logDir) } catch { /* ignore */ }
-      let copied = 0
-      for (const fileName of names) {
-        if (!/\.log|exit-|crash/.test(fileName)) continue
-        const text = safeRead(join(paths.logDir, fileName))
-        if (!text) continue
-        if (safeWrite(join(rescueDir, 'logs', 'files-' + fileName), text)) copied++
-      }
-      for (const [label, p] of [['extensions-state.json', paths.state], ['boot-journal.json', paths.journal], ['last-crash.json', paths.crash]]) {
-        const text = safeRead(p)
-        if (text && safeWrite(join(rescueDir, 'logs', label), text)) copied++
-      }
-      note(rescueDir, `snapshot-logs: 导出 ${copied} 个文件`)
-      return { ok: true, detail: `已导出 ${copied} 个文件到 ${join(rescueDir, 'logs')}` }
-    }
-
-    if (action === 'self-check') {
-      return { ok: true, detail: '自检在下一轮组装时执行，结果写入 sentinel.log' }
-    }
-
-    return { ok: false, detail: `未知 action: ${action}` }
-  } catch (error) {
-    note(rescueDir, `执行 ${action} 异常: ${error && error.message}`)
-    return { ok: false, detail: `执行异常: ${error && error.message}` }
-  }
-}
-
-/** 处理下载目录里的所有指令，执行后移到 done/。 */
-export function processOrders(paths, options = {}) {
-  const watch = options.watchDirectory || DOWNLOAD
-  const rescueDir = options.rescueDir || RESCUE
-  const doneDir = join(rescueDir, 'done')
-  const entries = listOrders(watch)
-  const results = []
-  if (entries.length === 0) return results
-  safeMkdir(doneDir)
-  for (const entry of entries) {
-    const outcome = entry.invalid
-      ? { ok: false, detail: entry.invalid }
-      : runOrder(entry, paths, { rescueDir })
-    results.push({ file: entry.fileName, ok: outcome.ok, detail: outcome.detail })
-    note(rescueDir, `指令 ${entry.fileName}: ${outcome.ok ? 'OK' : 'FAIL'} — ${outcome.detail}`)
-    try {
-      const dest = join(doneDir, `${Date.now()}-${basename(entry.file)}`)
-      writeFileSync(dest, JSON.stringify({ source: entry.fileName, ok: outcome.ok, detail: outcome.detail, at: Date.now() }, null, 2))
-      unlinkSync(entry.file)
-    } catch { /* 移动失败就留着，下轮会重试 */ }
-  }
-  return results
-}
-
-/** 工具：查救援状态。 */
-export function makeStatusTool(paths) {
-  return {
-    name: 'rescue_status',
-    description: '查看 DSH 救援状态：安全模式是否开启、哪些插件包被暂停、最近一次崩溃记录、引擎日志尾部、等待执行的救援指令。模型还能用时，用它快速体检。',
+    name: 'table_html',
+    description:
+      '把 Markdown 表格写成手机上看得到的 HTML 文件。当用户明确要求表格、或数据是真正的宽表（多行 × 长单元格）时使用：本应用的原生表格每格只显示一行并截断，HTML 文件则自动换行且可横向滚动。返回文件路径，回复里给出结论与路径，不要把宽表直接贴进回复。',
+    // ⚠️ 顶层必须是 object schema —— 少这层外壳会让所有对话的 API 请求 400。
     parameters: {
       type: 'object',
       properties: {
-        includeLogTail: { type: 'boolean', description: '是否附带引擎日志最后 30 行' },
-      },
-      required: [],
-      additionalProperties: false,
-    },
-    output: {
-      schema: {
-        type: 'object',
-        properties: {
-          safeMode: { type: 'boolean' },
-          suspended: { type: 'array', items: { type: 'string' } },
-          crash: { type: 'string' },
-          pendingOrders: { type: 'array', items: { type: 'string' } },
-          logTail: { type: 'string' },
-          summary: { type: 'string' },
-        },
-        required: ['safeMode', 'suspended', 'pendingOrders', 'summary'],
-        additionalProperties: false,
-      },
-      render: (_args, value) => [{ type: 'text', text: value.summary }],
-    },
-    execute(args) {
-      try {
-        const state = readState(paths)
-        const suspended = Object.keys(state.suspended || {})
-        const crashText = safeRead(paths.crash)
-        let crash = ''
-        if (crashText) {
-          try {
-            const parsed = JSON.parse(crashText)
-            crash = `${parsed.message || '未知错误'}（${parsed.at ? new Date(parsed.at).toISOString() : '时间未知'}）`
-          } catch { crash = crashText.slice(0, 300) }
-        }
-        const pending = listOrders(DOWNLOAD).map((e) => e.fileName)
-        let logTail = ''
-        if (args && args.includeLogTail) {
-          const text = safeRead(join(paths.logDir, 'engine.log'))
-          logTail = text.split('\n').slice(-30).join('\n')
-        }
-        const lines = []
-        lines.push(`安全模式：${state.safeMode && state.safeMode.active ? '开启' : '关闭'}`)
-        lines.push(`被暂停的插件包：${suspended.length === 0 ? '无' : suspended.join(', ')}`)
-        lines.push(`最近崩溃：${crash || '无记录'}`)
-        lines.push(`待执行救援指令：${pending.length === 0 ? '无' : pending.join(', ')}`)
-        const value = {
-          safeMode: Boolean(state.safeMode && state.safeMode.active),
-          suspended,
-          pendingOrders: pending,
-          summary: lines.join('\n'),
-        }
-        if (crash) value.crash = crash
-        if (logTail) value.logTail = logTail
-        return value
-      } catch (error) {
-        return { safeMode: false, suspended: [], pendingOrders: [], summary: `读取状态失败：${error && error.message}` }
-      }
-    },
-  }
-}
-
-/** 工具：让模型主动给救援台写一条指令（人工接管前的兜底）。 */
-export function makeOrderTool(paths, rescueDir) {
-  return {
-    name: 'rescue_queue',
-    description: '给自己或下次启动排一条救援指令（例如禁用某个坏插件、强制安全模式）。写进 /sdcard/Download，重启 DSH 后由救援哨兵执行。用于模型能用、但担心重启后不可用的场景。',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
+        markdown: {
           type: 'string',
-          description: '指令类型',
-          enum: ['disable-plugin', 'enable-plugin', 'suspend-bundle', 'safe-mode', 'unsafe-mode', 'restore-patch', 'snapshot-logs'],
+          description: 'Markdown 表格源码（含表头行与 |---| 分隔行），或制表符分隔的纯文本表格。',
         },
-        target: { type: 'string', description: '目标插件 id 或包名（safe-mode / restore-patch / snapshot-logs 不需要）' },
-        reason: { type: 'string', description: '写入执行记录的备注' },
+        title: {
+          type: 'string',
+          description: '表格标题，用于页面标题与文件名，例如「1.21.1 修复清单」。',
+        },
+        path: {
+          type: 'string',
+          description: '可选：输出 HTML 的绝对路径。省略则写入配置的 outputDir。',
+        },
       },
-      required: ['action'],
+      required: ['markdown'],
       additionalProperties: false,
     },
     output: {
       schema: {
         type: 'object',
         properties: {
-          queued: { type: 'boolean' },
           path: { type: 'string' },
-          message: { type: 'string' },
+          rows: { type: 'integer' },
+          columns: { type: 'integer' },
         },
-        required: ['queued', 'message'],
+        required: ['path', 'rows', 'columns'],
         additionalProperties: false,
       },
-      render: (_args, value) => [{ type: 'text', text: value.message }],
+      render: (_args, value) => [{
+        type: 'text',
+        text: `已生成 ${value.rows} 行 × ${value.columns} 列的 HTML 表格：${value.path}`,
+      }],
     },
-    execute(args) {
-      try {
-        const action = args && args.action
-        const target = args && args.target ? String(args.target).trim() : ''
-        if (!action) return { queued: false, message: '缺少 action' }
-        const order = { dshRescue: 1, action, createdAt: Date.now(), createdAtLocal: new Date().toISOString(), reason: String((args && args.reason) || '') }
-        if (target) order.target = target
-        const tag = (target || action).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 40)
-        const file = join(DOWNLOAD, `dsh-rescue-${tag}-${order.createdAt}.json`)
-        safeMkdir(DOWNLOAD)
-        const ok = safeWrite(file, JSON.stringify(order, null, 2))
-        note(rescueDir, `rescue_queue: ${ok ? '已排入 ' + file : '写入失败'}`)
-        return ok
-          ? { queued: true, path: file, message: `已排入救援指令：${action}${target ? ' → ' + target : ''}。重启 DSH 后由哨兵执行。` }
-          : { queued: false, message: '写入 Download 失败' }
-      } catch (error) {
-        return { queued: false, message: `排队失败：${error && error.message}` }
+    async execute(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      const { header, rows } = parseTable(input.markdown)
+      const title = typeof input.title === 'string' ? input.title : ''
+
+      let target
+      if (typeof input.path === 'string' && input.path.trim()) {
+        target = resolve(input.path.trim())
+      } else {
+        const dir = resolve(cfg.outputDir)
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+        target = join(dir, `${slugify(title || 'table')}-${stamp}.html`)
       }
+
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, renderHtml({ title, header, rows }), 'utf8')
+
+      return { path: target, rows: rows.length, columns: header.length }
     },
   }
 }
 
-/** 事件监听必须吞掉所有异常：救援插件自己不能成为新的故障源。 */
-function guarded(fn, onError) {
-  return function guardedListener(...args) {
-    try { return fn(...args) } catch (error) { try { onError(error) } catch { /* ignore */ } }
-  }
-}
+// ── 插件入口 ────────────────────────────────────────────────────────────────
 
-/**
- * 插件入口。任何一步失败都只影响本插件自己的能力，绝不向上抛错。
- * @param ctx - Cordis 插件上下文。
- * @param config - 见 DEFAULT_CONFIG。
- */
-export function apply(ctx, config) {
-  let cfg
-  try {
-    // 宽容解析：配置写歪只告警不空转（救援插件必须活着）。
-    cfg = normalizeConfig(config || {}, (m) => note(RESCUE, "配置告警：" + m))
-  } catch (error) {
-    // 兜底：连宽容解析都抛出时，仍用默认配置继续跑——救援插件不能死。
-    try { note(RESCUE, `配置解析异常，改用默认值继续：${error && error.message}`) } catch { /* ignore */ }
-    cfg = normalizeConfig({})
-  }
-  if (!cfg.enabled) {
-    note(cfg.rescueDirectory, '配置 enabled=false，救援哨兵空转')
-    return
-  }
+export function apply(ctx, rawConfig) {
+  const cfg = normalizeConfig(rawConfig)
+  if (!cfg.enabled) return 0
 
-  const rescueDir = cfg.rescueDirectory || RESCUE
-  const paths = resolvePaths()
-  safeMkdir(rescueDir)
-  safeMkdir(join(rescueDir, 'logs'))
-  safeMkdir(join(rescueDir, 'commands'))
+  ctx.effect(() =>
+    ctx.systemPrompt.section({
+      name: SECTION_NAME,
+      order: SECTION_ORDER,
+      text: buildRules(cfg),
+      // 规则里有 ``` 与 `…`，不参与 {{变量}} 插值，避免任何解析歧义。
+      interpolate: false,
+    }),
+  )
 
-  /** 待提醒模型的错误（内存态，重启即清）。 */
-  const pendingErrors = []
-  const reportedSchemaIssues = new Set()
-
-  const record = (kind, message) => {
-    const text = `${kind}: ${message}`
-    pendingErrors.push(text)
-    if (pendingErrors.length > 20) pendingErrors.shift()
-    note(rescueDir, text)
-  }
-
-  // ── 启动后处理下载目录里的救援指令 ───────────────────────────────────────
-  // 延迟到引擎把插件挂完之后再动文件，避免和 app 的启动流程抢 I/O。
-  const runDeferred = () => {
-    try {
-      const results = processOrders(paths, { watchDirectory: cfg.watchDirectory, rescueDir })
-      for (const item of results) {
-        if (!item.ok) record('救援指令执行失败', `${item.file}: ${item.detail}`)
-      }
-    } catch (error) {
-      note(rescueDir, `processOrders 异常: ${error && error.message}`)
-    }
-  }
-  // 把插件清单写进救援台目录，供 PWA 直接渲染
-  try {
-    const info = exportPluginsManifest(paths, cfg)
-    if (!info.ok) note(rescueDir, "插件清单导出失败: " + info.target)
-  } catch (error) {
-    note(rescueDir, "插件清单导出异常: " + (error && error.message))
-  }
-
-  // ── 本机救援台控制台（127.0.0.1）────────────────────────────────────────
-  // 只绑回环地址；启动失败也不影响插件其余能力。
-  try {
-    const consolePromise = startConsoleServer(cfg, paths, rescueDir, (dir, msg) => note(dir, msg))
-    if (consolePromise && typeof consolePromise.then === 'function') {
-      consolePromise.then((started) => {
-        if (!started) return
-        // 服务器切到长期状态后解除 unref 影响：这里只做记录。
-      }).catch((error) => {
-        try { note(rescueDir, '控制台启动异常：' + (error && error.message)) } catch { /* ignore */ }
-      })
-    }
-  } catch (error) {
-    note(rescueDir, '控制台接入失败：' + (error && error.message))
-  }
-
-  try {
-    const timer = setTimeout(runDeferred, 2500)
-    if (timer && typeof timer.unref === 'function') timer.unref()
-  } catch { /* ignore */ }
-
-  // ── 工具 ────────────────────────────────────────────────────────────────
-  try {
-    ctx.inject(['tools'], (host) => {
-      const tools = [makeStatusTool(paths), makeOrderTool(paths, rescueDir)]
-      for (const tool of tools) {
-        try {
-          host.effect(() => host.tools.register(tool))
-        } catch (error) {
-          note(rescueDir, `注册工具 ${tool && tool.name} 失败: ${error && error.message}`)
-        }
-      }
+  if (cfg.htmlTool) {
+    ctx.inject(['tools'], host => {
+      host.effect(() => host.tools.register(makeTableHtmlTool(cfg)))
     })
-  } catch (error) {
-    note(rescueDir, `tools 接入失败: ${error && error.message}`)
   }
 
-  // ── 工具 schema 自检：在每次组装提示词时顺带检查 ──────────────────────────
-  try {
-    ctx.on('system-prompt/assemble', (assembly, _context, next) => {
-      try {
-        const tools = assembly && Array.isArray(assembly.tools) ? assembly.tools : []
-        const bad = auditTools(tools)
-        for (const issue of bad) {
-          const key = issue.name + '|' + issue.problems.join(';')
-          if (reportedSchemaIssues.has(key)) continue
-          reportedSchemaIssues.add(key)
-          record('非法工具 schema', `${issue.name}: ${issue.problems.join('；')}`)
-          if (cfg.autoDisableUnsafeTools) {
-            note(rescueDir, `autoDisableUnsafeTools 已开启，但无法可靠推断该工具属于哪个插件；请在救援台手动禁用。`)
-          }
-        }
-      } catch (error) {
-        note(rescueDir, `schema 自检异常: ${error && error.message}`)
-      }
-      return next()
-    })
-  } catch (error) {
-    note(rescueDir, `system-prompt 监听失败: ${error && error.message}`)
-  }
-
-  // ── 请求错误记录 ────────────────────────────────────────────────────────
-  const onAgentError = guarded((payload) => {
-    record('请求错误', String(describePayload(payload)).slice(0, 500))
-  }, (error) => note(rescueDir, `错误监听异常: ${error && error.message}`))
-  for (const eventName of ['agent/error', 'agent/request-error']) {
-    try { ctx.on(eventName, onAgentError) } catch (error) { note(rescueDir, `监听 ${eventName} 失败: ${error && error.message}`) }
-  }
-
-  // ── 事后提醒：把上次的故障写进动态上下文，让模型自己收尾 ──────────────────
-  if (cfg.remindOnErrors) {
-    try {
-      ctx.inject(['systemPrompt'], (host) => {
-        host.effect(() => host.systemPrompt.context({
-          name: 'rescue-sentinel:reminder',
-          order: 9900,
-          interpolate: false,
-          text: () => {
-            if (pendingErrors.length === 0) return ''
-            const list = pendingErrors.slice(-5).map((line) => '- ' + line).join('\n')
-            return [
-              '## 上一次运行出过错（救援哨兵记录）',
-              '',
-              list,
-              '',
-              '如果这是刚发生的事故：先用 `rescue_status` 看现场，处理完再向用户说明。',
-              '如果已经恢复：把结论写进 `dsh-home/skills/dsh-plugin-safety/` 或事故簿，并提醒用户更新经验。',
-            ].join('\n')
-          },
-        }))
-      })
-    } catch (error) {
-      note(rescueDir, `提醒上下文注册失败: ${error && error.message}`)
-    }
-  }
-
-  note(rescueDir, `救援哨兵已挂载（watch=${cfg.watchDirectory}）`)
+  return cfg.htmlTool ? 2 : 1
 }
 
-/** 测试用内部导出。 */
-export const internals = {
-describePayload,
-  normalizeConfig,
-  setDisabledInPatch,
-  auditToolSchema,
-  auditTools,
-  listOrders,
-  runOrder,
-  processOrders,
-  resolvePaths,
-  readState,
-  listPatchEntries,
-  exportPluginsManifest,
-  buildPluginsManifest,
-  startConsoleServer,
-}
+// 供离线测试使用（不被 DSH 加载路径使用）
+export const internals = { normalizeConfig, buildRules, parseTable, renderHtml, splitRow, slugify, makeTableHtmlTool }
