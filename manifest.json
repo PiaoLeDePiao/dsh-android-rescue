@@ -1,12 +1,12 @@
 {
-  "name": "DSH 救援台",
-  "short_name": "救援台",
-  "description": "DSH-Android 插件故障预防与救援控制台（离线可用）",
+  "name": "PWA 管理台",
+  "short_name": "管理台",
+  "description": "本机 PWA 托管管理器：注册、端口分配、启停、更新",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#131722",
-  "theme_color": "#131722",
+  "background_color": "#101418",
+  "theme_color": "#101418",
   "icons": [
     { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
