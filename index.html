@@ -78,7 +78,11 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
 <main>
 <section id="triage" class="show">
   <div class="card">
-    <h2>先判断坏在哪一层 <span class="badge">30 秒</span></h2>
+    <h2>  <div class="card warn">
+    <h2>访问前提：先开 DSH，再开本页</h2>
+    <p>控制台服务跑在 DSH 引擎进程里。引擎休眠/被杀时 <code>127.0.0.1:8788</code> 会提示“无法连接”——这是正常的，不是坏了。先打开 DSH 应用保持前台，再访问本地址即可。</p>
+  </div>
+先判断坏在哪一层 <span class="badge">30 秒</span></h2>
     <p>DSH-Android 的故障分两类，处置方式完全不同，别搞反：</p>
     <table>
       <tr><th>症状</th><th>层级</th><th>你能做什么</th></tr>
