@@ -79,8 +79,8 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
 <section id="triage" class="show">
   <div class="card">
     <h2>  <div class="card warn">
-    <h2>访问前提：先开 DSH，再开本页</h2>
-    <p>控制台服务跑在 DSH 引擎进程里。引擎休眠/被杀时 <code>127.0.0.1:8788</code> 会提示“无法连接”——这是正常的，不是坏了。先打开 DSH 应用保持前台，再访问本地址即可。</p>
+    <h2>访问前提（按你打开的地址区分）</h2>
+    <p id="hostNote">正在判断本页由谁托管…</p>
   </div>
 先判断坏在哪一层 <span class="badge">30 秒</span></h2>
     <p>DSH-Android 的故障分两类，处置方式完全不同，别搞反：</p>
@@ -310,7 +310,21 @@ kbd{font-family:var(--mono);font-size:11.5px;border:1px solid var(--line);border
     if (!isLocalConsole()) return;
     fetch('./api/state').then(function(r){ return r.json() }).then(function(data){
       window.DSH_PLUGINS = data;
-      loadPluginManifest();
+      loadPluginManifest()
+  // 访问前提提示：按端口区分托管方
+  (() => {
+    const el = document.getElementById("hostNote")
+    if (!el) return
+    const port = Number(location.port || (location.protocol === "http:" ? 80 : 443))
+    if (port === 8800 || port > 8800) {
+      el.innerHTML = "本页由 <b>PWA supervisor</b>（独立常驻进程）托管：<b>不需要打开 DSH</b>，随时可访问。仅当手机重启后才需要先打开一次 DSH（看门狗会自动把服务拉起来）。"
+    } else if (port === 8788) {
+      el.innerHTML = "本页跑在 DSH 引擎进程里。引擎休眠/被杀时地址会提示“无法连接”——这是正常的。先打开 DSH 应用保持前台，再访问。建议改用常驻版：<a href=\"http://127.0.0.1:8800/\">http://127.0.0.1:8800/</a>"
+    } else {
+      el.innerHTML = "本页以静态方式打开（离线模式）：执行动作会改为下载指令文件，需重启 DSH 生效。常驻在线版：<a href=\"http://127.0.0.1:8800/\">http://127.0.0.1:8800/</a>"
+    }
+  })();
+;
     }).catch(function(){ /* ignore */ });
   }
   function performAction(order){
